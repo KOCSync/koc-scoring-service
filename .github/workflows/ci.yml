@@ -1,0 +1,134 @@
+# CI riêng của koc-scoring-service (Python) — KHÔNG dùng ci-workflows/service-ci.yml:
+# workflow đó dành cho Java và bump version vào application-workload (ArgoCD sẽ deploy lên VPS BE).
+#
+#   PR vào main : test + build thử image
+#   Push main   : test → push ghcr.io/<owner>/koc-scoring-service:<sha> → SSH deploy sang VPS AI
+#
+# Secret của repo (Settings → Secrets → Actions), thiếu thì bỏ qua bước deploy:
+#   AI_VPS_HOST          IP / hostname VPS AI
+#   AI_VPS_USER          user deploy (mặc định "deploy")
+#   AI_VPS_SSH_KEY       private key SSH của user deploy
+#   AI_VPS_KNOWN_HOSTS   dòng known_hosts của VPS AI (ssh-keyscan -t ed25519 <ip>)
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: koc-scoring-service
+  IS_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-test-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q -s
+
+  image:
+    name: Docker image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Resolve image
+        id: meta
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Login to GHCR
+        if: env.IS_RELEASE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (PR) / Build & push (main)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ env.IS_RELEASE == 'true' }}
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha,scope=${{ env.IMAGE_NAME }}
+          cache-to: type=gha,scope=${{ env.IMAGE_NAME }},mode=max
+
+  deploy:
+    name: Deploy VPS AI
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-deploy-vps-ai
+      cancel-in-progress: false
+    env:
+      HOST: ${{ secrets.AI_VPS_HOST }}
+      USER_NAME: ${{ secrets.AI_VPS_USER || 'deploy' }}
+      SSH_KEY: ${{ secrets.AI_VPS_SSH_KEY }}
+      KNOWN_HOSTS: ${{ secrets.AI_VPS_KNOWN_HOSTS }}
+    steps:
+      - name: Check deploy secrets
+        id: check
+        run: |
+          if [ -z "$HOST" ] || [ -z "$SSH_KEY" ] || [ -z "$KNOWN_HOSTS" ]; then
+            echo "::notice::Chưa set AI_VPS_HOST / AI_VPS_SSH_KEY / AI_VPS_KNOWN_HOSTS — bỏ qua deploy (image đã push)."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v5
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Setup SSH
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+      - name: Copy compose + Caddyfile, pull & up
+        if: steps.check.outputs.skip != 'true'
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sed -i "s/__IMAGE_TAG__/${TAG}/" deploy/docker-compose.yml
+          grep -q "koc-scoring-service:${TAG}" deploy/docker-compose.yml
+          SSH="ssh -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          scp -i ~/.ssh/id_deploy -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            deploy/docker-compose.yml deploy/Caddyfile "${USER_NAME}@${HOST}:/opt/koc-ai/"
+          $SSH "${USER_NAME}@${HOST}" 'set -e; cd /opt/koc-ai; docker compose pull --quiet; docker compose up -d --remove-orphans; docker image prune -f >/dev/null'
+          for i in $(seq 1 12); do
+            if $SSH "${USER_NAME}@${HOST}" 'cd /opt/koc-ai && docker compose ps koc-api --format "{{.Health}}"' | grep -q healthy; then
+              echo "### Deployed koc-scoring-service ${TAG:0:7} → VPS AI" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::koc-api chưa healthy sau 2 phút — xem: docker compose logs koc-api"
+          exit 1
+
+      - name: Cleanup SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy

@@ -1,0 +1,9 @@
+# Caddy tự xin chứng chỉ Let's Encrypt cho {$AI_DOMAIN} (cần cổng 80 mở cho mọi IP khi xin / gia hạn).
+# Firewall (ufw) chỉ mở 443 cho IP VPS BE; API key kiểm tra ở koc-api.
+{$AI_DOMAIN} {
+	request_body {
+		max_size 10MB
+	}
+	header -Server
+	reverse_proxy koc-api:8000
+}
