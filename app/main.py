@@ -5,6 +5,8 @@ koc-scoring-service — API chấm điểm KOC (chạy trên VPS AI, sau Caddy H
   POST /api/v1/ingest/posts    content-service đẩy daily snapshot + caption
   POST /api/v1/ingest/orders   content-service đẩy tổng đơn theo mã của KOC
   POST /api/v1/score           campaign-service hỏi điểm KOC cho chiến dịch
+  POST /api/v1/content/check   duyệt bài đăng KOC theo checklist (202, xếp hàng cho worker nếu cần video)
+  GET  /api/v1/content/check/{job_id}
 Mọi /api/* cần header X-Api-Key = AI_API_KEY.
 """
 from __future__ import annotations
@@ -17,8 +19,14 @@ import sqlalchemy as sa
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
+from uuid import UUID
+
+from app import content_db  # noqa: F401  (đăng ký bảng content_jobs vào metadata trước create_all)
 from app import db
 from app.config import Settings, load_settings
+from app.content_config import ContentSettings, load_content_settings
+from app.content_schemas import ContentCheckAccepted, ContentCheckRequest, ContentCheckResult
+from app.content_service import ContentCheckService
 from app.schemas import (IngestOrdersRequest, IngestPostsRequest, IngestResponse, ScoreRequest,
                          ScoreResponse)
 from app.service import ScoringService
@@ -26,8 +34,9 @@ from app.service import ScoringService
 log = logging.getLogger("koc_scoring")
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, content_settings: ContentSettings | None = None) -> FastAPI:
     settings = settings or load_settings()
+    content_settings = content_settings or load_content_settings()
     engine = db.create_engine(settings.database_url)
 
     @asynccontextmanager
@@ -39,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="koc-scoring-service", version="1.0.0", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url=None)
     service = ScoringService(engine, settings.engine, settings.fraud_contamination)
+    content = ContentCheckService(engine, content_settings)
     expected = settings.api_key.encode("utf-8")
 
     def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
@@ -68,6 +78,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
               dependencies=[Depends(require_api_key)])
     def score(body: ScoreRequest):
         return ScoreResponse(scores=service.score(body))
+
+    @app.post("/api/v1/content/check", status_code=202, response_model=ContentCheckAccepted,
+              dependencies=[Depends(require_api_key)])
+    def content_check(body: ContentCheckRequest):
+        return content.submit(body)
+
+    @app.get("/api/v1/content/check/{job_id}", response_model=ContentCheckResult,
+             dependencies=[Depends(require_api_key)])
+    def content_check_result(job_id: UUID):
+        r = content.get(job_id)
+        if r is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        return r
 
     return app
 
