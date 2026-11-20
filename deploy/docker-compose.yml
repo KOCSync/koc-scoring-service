@@ -32,6 +32,9 @@ services:
       FRAUD_ALPHA: ${FRAUD_ALPHA:-0.5}
       HALF_LIFE_DAYS: ${HALF_LIFE_DAYS:-30}
       MIN_POSTS: ${MIN_POSTS:-3}
+      CONTENT_FUZZY_PASS: ${CONTENT_FUZZY_PASS:-90}
+      CONTENT_FUZZY_REVIEW: ${CONTENT_FUZZY_REVIEW:-75}
+      CONTENT_OCR_ENABLED: "false"
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,6 +45,46 @@ services:
       retries: 3
       start_period: 20s
     mem_limit: 768m
+
+  # Duyệt content: lấy job từ bảng content_jobs, tải video, chép lời (faster-whisper small int8), kiểm checklist.
+  # Cùng image với koc-api, KHÔNG mở cổng. Model tải lần đầu vào volume "models" (pin revision trong code).
+  koc-content-worker:
+    image: ghcr.io/vodyasimp/koc-scoring-service:__IMAGE_TAG__
+    command: ["python", "-m", "worker.content"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AI_API_KEY: ${AI_API_KEY:?AI_API_KEY chưa có trong .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-koc_scoring}
+      POSTGRES_USER: ${POSTGRES_USER:-koc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa có trong .env}
+      HF_HOME: /models/hf
+      OMP_NUM_THREADS: "3"
+      CONTENT_ASR_MODEL: ${CONTENT_ASR_MODEL:-small}
+      CONTENT_MAX_VIDEO_SEC: ${CONTENT_MAX_VIDEO_SEC:-300}
+      CONTENT_MAX_VIDEO_MB: ${CONTENT_MAX_VIDEO_MB:-200}
+      CONTENT_JOB_TIMEOUT_SEC: ${CONTENT_JOB_TIMEOUT_SEC:-900}
+      CONTENT_SIM_PASS: ${CONTENT_SIM_PASS:-0.85}
+      CONTENT_SIM_REVIEW: ${CONTENT_SIM_REVIEW:-0.78}
+      CONTENT_FUZZY_PASS: ${CONTENT_FUZZY_PASS:-90}
+      CONTENT_FUZZY_REVIEW: ${CONTENT_FUZZY_REVIEW:-75}
+      CONTENT_OCR_ENABLED: "false"
+      CONTENT_TRANSCRIPT_DAYS: ${CONTENT_TRANSCRIPT_DAYS:-90}
+    volumes:
+      - models:/models
+    # Heartbeat do worker ghi mỗi vòng lặp (kể cả lúc đang tải model)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/tmp/content-worker.heartbeat')<1200 else 1)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    stop_grace_period: 60s
+    cpus: 3
+    mem_limit: 4g
 
   postgres:
     image: postgres:16.4-alpine
@@ -60,6 +103,7 @@ services:
     mem_limit: 384m
 
 volumes:
+  models:
   pgdata:
   caddy_data:
   caddy_config:
