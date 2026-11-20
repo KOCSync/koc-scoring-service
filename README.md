@@ -4,7 +4,7 @@ Hệ thống AI chấm điểm mức độ phù hợp của KOC cho chiến dị
 (Caddy HTTPS + FastAPI + Postgres), tách hẳn khỏi cụm Kubernetes của BE.
 
 ```
-VPS BE: content-service (04:00) ──POST /api/v1/ingest/posts, /ingest/orders──▶ https://ai.ko-sync.io.vn
+VPS BE: content-service (04:00) ──POST /api/v1/ingest/posts, /ingest/orders──▶ https://ai.api-ko-sync.io.vn
 VPS BE: campaign-service ─────────POST /api/v1/score ──────────────────────▶ ◀── điểm, đóng góp, fraud_risk
 Header X-Api-Key (= AI_API_KEY, >= 32 ký tự). Firewall VPS AI chỉ mở 443 cho IP VPS BE.
 ```

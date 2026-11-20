@@ -10,7 +10,7 @@ services:
       - "80:80"
       - "443:443"
     environment:
-      AI_DOMAIN: ${AI_DOMAIN:-ai.ko-sync.io.vn}
+      AI_DOMAIN: ${AI_DOMAIN:-ai.api-ko-sync.io.vn}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
