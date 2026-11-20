@@ -1,0 +1,65 @@
+# VPS AI: /opt/koc-ai/docker-compose.yml — CI copy sang và thay __IMAGE_TAG__ bằng commit SHA.
+# Biến lấy từ /opt/koc-ai/.env (xem .env.example). Chỉ caddy mở cổng ra ngoài.
+name: koc-ai
+
+services:
+  caddy:
+    image: caddy:2.8.4-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      AI_DOMAIN: ${AI_DOMAIN:-ai.ko-sync.io.vn}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - koc-api
+    mem_limit: 64m
+
+  koc-api:
+    image: ghcr.io/vodyasimp/koc-scoring-service:__IMAGE_TAG__
+    restart: unless-stopped
+    environment:
+      AI_API_KEY: ${AI_API_KEY:?AI_API_KEY chưa có trong .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-koc_scoring}
+      POSTGRES_USER: ${POSTGRES_USER:-koc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa có trong .env}
+      FRAUD_CONTAMINATION: ${FRAUD_CONTAMINATION:-0.05}
+      FRAUD_ALPHA: ${FRAUD_ALPHA:-0.5}
+      HALF_LIFE_DAYS: ${HALF_LIFE_DAYS:-30}
+      MIN_POSTS: ${MIN_POSTS:-3}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    mem_limit: 768m
+
+  postgres:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-koc_scoring}
+      POSTGRES_USER: ${POSTGRES_USER:-koc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD chưa có trong .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    mem_limit: 384m
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
