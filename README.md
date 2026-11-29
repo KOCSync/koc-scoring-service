@@ -151,6 +151,13 @@ Response GET thêm `engine` (`gemini` | `local`), `engine_detail` (`model`, `pro
 
 File video tải về không có đuôi: mime type lấy bằng ffprobe (`format_name` `mov,mp4,…` → `video/mp4`, `matroska,webm` → `video/webm`, không nhận ra → `video/mp4`) và truyền tường minh lúc upload (`UploadFileConfig(mime_type=…)`).
 
+**Bài nộp là ảnh** (`video_url` trỏ tới JPG / PNG / WebP, vd ảnh `TASK_SUBMISSION`): ffprobe nhận ảnh qua
+`png_pipe` / `jpeg_pipe` / `webp_pipe` / `image2` (không có duration — trước đây làm job `failed`).
+Gemini chấm bằng prompt riêng cho ảnh (`prompt_version: v1-image`, không âm thanh, không mốc thời gian, không gửi fps);
+`script` → `uncertain` "ảnh không có lời nói"; `duration_range` → `uncertain`. Engine local không đọc được ảnh
+(không có lời nói, OCR tắt) → mọi tiêu chí nội dung `uncertain`, bài `needs_review`. Ảnh định dạng khác (BMP…) → `failed`
+(lỗi đầu vào). Kết quả có `extra.media_kind` (`image` | `video`).
+
 Đo trên VPS AI (29/11/2026, `gemini-3.5-flash-lite`): khoảng 7k token vào / 0.5k ra mỗi video 1–2 phút,
 15–25 s / job, **dưới 100đ / video**. fps 1.0 cho video ≤ 120 s, 0.5 cho video dài hơn.
 
