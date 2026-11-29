@@ -160,7 +160,7 @@ class GenerateOutput:
 
 
 class Transport(Protocol):
-    def upload(self, path: Path) -> FileRef: ...
+    def upload(self, path: Path, mime_type: str) -> FileRef: ...
 
     def refresh(self, f: FileRef) -> FileRef: ...
 
@@ -172,16 +172,23 @@ class Transport(Protocol):
 class SdkTransport:
     """google-genai 3.6.1 — đúng cách đã test trên VPS AI. Mọi lỗi SDK → GeminiError (không kèm key)."""
 
-    def __init__(self, api_key: str, model: str, timeout_sec: int):
+    def __init__(self, api_key: str, model: str, timeout_sec: int, http_client=None):
+        """http_client: httpx2.Client tuỳ chọn (test gắn MockTransport để chạy SDK thật trên HTTP giả)."""
         from google import genai
         from google.genai import types
 
         self._types = types
-        self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=int(timeout_sec * 1000)))
+        options = types.HttpOptions(timeout=int(timeout_sec * 1000))
+        if http_client is not None:
+            options = types.HttpOptions(timeout=int(timeout_sec * 1000), httpx_client=http_client)
+        self._client = genai.Client(api_key=api_key, http_options=options)
         self.model = model
 
-    def upload(self, path: Path) -> FileRef:
-        return self._ref(self._guard(lambda: self._client.files.upload(file=str(path))))
+    def upload(self, path: Path, mime_type: str) -> FileRef:
+        # File tải về không có đuôi → SDK không đoán được mime ("Unknown mime type"): luôn truyền tường minh
+        t = self._types
+        return self._ref(self._guard(lambda: self._client.files.upload(
+            file=str(path), config=t.UploadFileConfig(mime_type=mime_type))))
 
     def refresh(self, f: FileRef) -> FileRef:
         return self._ref(self._guard(lambda: self._client.files.get(name=f.name)))
@@ -428,7 +435,7 @@ class GeminiChecker:
     # ------------------------------------------------------------------ chấm
 
     def check(self, video: Path, duration: float | None, post: Post, checklist: Checklist,
-              deadline: float) -> GeminiRun:
+              deadline: float, mime_type: str = "video/mp4") -> GeminiRun:
         """Ném GeminiFallback khi phải chạy local. SAFETY → kết quả blocked (không fallback)."""
         fps = self.fps if (duration or 0) <= LONG_VIDEO_SEC else self.fps_long
         prompt = build_prompt(checklist, post.caption)
@@ -438,7 +445,7 @@ class GeminiChecker:
         while True:
             attempt += 1
             try:
-                run = self._once(video, fps, prompt, checklist, deadline)
+                run = self._once(video, mime_type, fps, prompt, checklist, deadline)
                 run.attempts = attempt
                 return run
             except QuotaExhaustedError as e:
@@ -459,11 +466,12 @@ class GeminiChecker:
                 log.warning("Gemini lỗi tạm thời (%s), thử lại sau %.0fs (lần %s)", e.code, wait, attempt)
                 self.sleep(wait)
 
-    def _once(self, video: Path, fps: float, prompt: str, checklist: Checklist, deadline: float) -> GeminiRun:
+    def _once(self, video: Path, mime_type: str, fps: float, prompt: str, checklist: Checklist,
+              deadline: float) -> GeminiRun:
         self._throttle(deadline)
         timings: dict[str, int] = {}
         t = self.clock()
-        f = self.transport.upload(video)
+        f = self.transport.upload(video, mime_type)
         try:
             limit = min(self.clock() + self.file_timeout_sec, deadline)
             while f.state == "PROCESSING":

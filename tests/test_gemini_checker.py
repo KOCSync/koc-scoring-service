@@ -9,7 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from engine.content.check import (Context, GeminiOutcome, GeminiPoint, GeminiScript, GeminiVerdict, Segment,
-                                  aggregate_script, evaluate, verdict)
+                                  Thresholds, aggregate_script, evaluate, verdict)
 from engine.content.gemini import (CIRCUIT_SEC, RESPONSE_SCHEMA, FileRef, GeminiChecker, GeminiFallback,
                                    GenerateOutput, PermanentGeminiError, QuotaExhaustedError, TransientGeminiError,
                                    build_prompt, classify_api_error, parse_response)
@@ -81,8 +81,9 @@ class FakeTransport:
         self.deleted = []
         self.delete_error = None
 
-    def upload(self, path):
+    def upload(self, path, mime_type):
         self.calls.append("upload")
+        self.mime = mime_type
         self._polls = self.processing_polls
         return FileRef(name="files/abc", state="PROCESSING" if self._polls else "ACTIVE", uri="gs://x",
                        mime_type="video/mp4")
@@ -259,6 +260,10 @@ def test_aggregate_script_rules():
     assert aggregate_script(_script(order_required=False), _pts("pass", "pass", "pass"), False).result == "pass"
 
 
+CALIBRATED = Thresholds(script_local_pass=True)      # đã calibrate e5: ý meaning được tự pass
+STRICT = Thresholds(local_strict=True)
+
+
 def test_local_engine_visual_uncertain_and_script_fuzzy_embed():
     data = {"criteria": [
         {"id": "v", "type": "visual", "text": "Sản phẩm xuất hiện rõ"},
@@ -273,12 +278,17 @@ def test_local_engine_visual_uncertain_and_script_fuzzy_embed():
     r = {x.id: x for x in evaluate(post, cl, ctx, FakeEmbedder())}
     assert r["v"].result == "uncertain" and "engine local không hỗ trợ" in r["v"].detail
     sc = r["sc"]
+    # Mặc định: ý meaning chấm bằng e5 tối đa uncertain (người duyệt xem lời trích); verbatim fuzzy vẫn pass
+    assert [p.result for p in sc.points] == ["uncertain", "pass"] and sc.result == "uncertain"
+    assert sc.points[0].quote and sc.points[1].start == 4
+
+    # Đã calibrate (CONTENT_SCRIPT_LOCAL_PASS=true): ý meaning pass, đúng thứ tự → pass
+    sc = {x.id: x for x in evaluate(post, cl, ctx, FakeEmbedder(), CALIBRATED)}["sc"]
     assert [p.result for p in sc.points] == ["pass", "pass"] and sc.order_ok is True and sc.result == "pass"
-    assert sc.points[1].start == 4
 
     # Sai thứ tự (câu kết nói trước) → uncertain khi order_required
     ctx.transcript = list(reversed([Segment(4, 8, ctx.transcript[0].text), Segment(0, 4, ctx.transcript[1].text)]))
-    sc = {x.id: x for x in evaluate(post, cl, ctx, FakeEmbedder())}["sc"]
+    sc = {x.id: x for x in evaluate(post, cl, ctx, FakeEmbedder(), CALIBRATED)}["sc"]
     assert sc.order_ok is False and sc.result == "uncertain"
 
     # Không có video_url → visual / script uncertain ngay lúc nộp (koc-api), không đợi worker
@@ -286,6 +296,36 @@ def test_local_engine_visual_uncertain_and_script_fuzzy_embed():
     assert [x.result for x in nv] == ["uncertain", "uncertain"]
     # Có video → đợi worker
     assert evaluate(post, cl, Context(caption="", video_expected=True), None, final=False) == [None, None]
+
+
+def test_local_engine_never_fails_only_because_of_transcript():
+    """Smoke test VPS: Whisper nghe "swatch" thành "soát" → keyword bắt buộc fail → cả bài fail oan."""
+    data = {"criteria": [
+        {"id": "kw_swatch", "type": "keyword_required", "any_of": ["swatch", "thử màu", "lên màu"],
+         "sources": ["transcript", "ocr"]},
+        {"id": "kw_caption", "type": "keyword_required", "any_of": ["swatch"], "sources": ["caption"]},
+        {"id": "sc", "type": "script", "points": [
+            {"id": "S4", "text": "Giá chỉ 99 nghìn", "mode": "meaning"},
+            {"id": "S5", "text": "Mua ngay tại link trong bio nhé", "mode": "verbatim"}]}]}
+    cl = _cl(data)
+    post = _post("Review son mới")
+    ctx = Context(caption=post.caption, video_expected=True, transcript=[
+        Segment(0, 5, "hôm nay mình soát qua mấy màu son của hãng"),
+        Segment(5, 9, "Ít tươi sản phẩm này mình đi ở trên. Mai ôi nhá.")])
+    r = {x.id: x for x in evaluate(post, cl, ctx, FakeEmbedder())}
+    assert r["kw_swatch"].result == "uncertain" and "ASR có thể nghe sai" in r["kw_swatch"].detail
+    assert r["kw_caption"].result == "fail"                         # caption là nguồn tất định: vẫn fail
+    sc = r["sc"]
+    assert [p.result for p in sc.points] == ["uncertain", "uncertain"]   # S4 không pass dễ dãi, S5 không fail oan
+    assert "ASR có thể nghe sai" in sc.points[1].note and sc.points[1].quote
+    assert verdict(list(r.values())) == "fail"                      # chỉ do kw_caption
+    del data["criteria"][1]
+    r = evaluate(post, _cl(data), ctx, FakeEmbedder())
+    assert verdict(r) == "needs_review" and not any(x.result == "fail" for x in r)
+
+    # CONTENT_LOCAL_STRICT=true: đánh fail như trước
+    r = {x.id: x for x in evaluate(post, _cl(data), ctx, FakeEmbedder(), STRICT)}
+    assert r["kw_swatch"].result == "fail" and r["sc"].points[1].result == "fail"
 
 
 # ------------------------------------------------------------------------------------------ checker

@@ -68,7 +68,7 @@ campaign-service ──GET /api/v1/content/check/{job_id}──▶ kết quả
 | `disclosure_label` | caption / hashtag; không có thì tìm trong lời nói (worker) |
 | `link_or_code` | mã nguyên từ, hoặc URL thuộc domain (kể cả subdomain; `brandx.vn.evil.com` không tính) |
 | `posting_window`, `duration_range` | so `published_at`; độ dài từ `duration_sec` hoặc ffprobe |
-| `keyword_required` | khớp chính xác (có dấu + bỏ dấu) → pass; transcript khớp gần đúng (rapidfuzz) ≥ 90 pass, 75–90 uncertain |
+| `keyword_required` | khớp chính xác (có dấu + bỏ dấu) → pass; transcript khớp gần đúng (rapidfuzz) ≥ 90 pass, 75–90 uncertain; không khớp trên transcript / OCR → **uncertain** "(ASR có thể nghe sai)" (Whisper nghe "swatch" thành "soát"); chỉ `fail` khi nguồn là caption hoặc `CONTENT_LOCAL_STRICT=true` |
 | `forbidden_terms` | có trong caption → **fail**; chỉ trong lời nói hoặc gần giống → **uncertain** (ASR có thể nghe nhầm) |
 | `key_message` | khớp nguyên văn → pass; không thì cosine e5-small (ONNX int8) giữa thông điệp và từng câu / cặp đoạn lời nói |
 
@@ -127,7 +127,10 @@ Mốc thời gian Gemini lệch vài giây → kèm `"approx": true`, chỉ đ�
 - `script`: 1–30 ý, `mode` = `meaning` (đúng ý) | `verbatim` (gần nguyên văn, bỏ qua "nha/nhé/ạ").
   Kết quả tính bằng code: ý bắt buộc `uncertain` → `uncertain`; tỉ lệ ý bắt buộc pass < `min_coverage` → `fail`;
   `order_required` mà sai thứ tự → `uncertain`; còn lại `pass`. Trả `coverage`, `order_ok`, `points[]`.
-  Engine local: `meaning` → e5, `verbatim` → rapidfuzz `partial_ratio`, thứ tự theo `start` của đoạn khớp.
+  Engine local: `meaning` → e5, **tối đa `uncertain`** (similarity e5 tiếng Việt cao sẵn 0.85–0.9, smoke test pass nhầm
+  "Giá chỉ 99 nghìn"); chỉ tự pass khi khớp nguyên văn hoặc `CONTENT_SCRIPT_LOCAL_PASS=true` (đã calibrate).
+  `verbatim` → rapidfuzz `partial_ratio`, không khớp → `uncertain` (trừ `CONTENT_LOCAL_STRICT=true`).
+  Thứ tự theo `start` của đoạn khớp. Engine local vì vậy không đánh `fail` chỉ vì transcript → bài `needs_review`.
 - Hashtag vẫn kiểm bằng rule. Hashtag phải **hiện trên video** thì thêm 1 tiêu chí `visual`.
 
 Response GET thêm `engine` (`gemini` | `local`), `engine_detail` (`model`, `prompt_version`, `fps`,
@@ -144,6 +147,9 @@ Response GET thêm `engine` (`gemini` | `local`), `engine_detail` (`model`, `pro
 | `GEMINI_MAX_RPM` (10) | giãn request trong 60 giây |
 | `GEMINI_MAX_DAILY_JOBS` (200, `0` = không giới hạn) | đếm job `done` engine gemini từ 0h giờ VN (DB, `updated_at`) + job đã gọi Gemini trong RAM; vượt → local, `daily_cap` |
 | Video > `GEMINI_MAX_VIDEO_SEC` (600) | local (`video_too_long`); local vẫn chỉ nhận ≤ `CONTENT_MAX_VIDEO_SEC` |
+| Lỗi lạ khác của SDK / code Gemini (vd `ValueError`) | local, `fallback_reason: internal:<TênLớp>`, traceback vào log; job không `failed` |
+
+File video tải về không có đuôi: mime type lấy bằng ffprobe (`format_name` `mov,mp4,…` → `video/mp4`, `matroska,webm` → `video/webm`, không nhận ra → `video/mp4`) và truyền tường minh lúc upload (`UploadFileConfig(mime_type=…)`).
 
 Đo trên VPS AI (29/11/2026, `gemini-3.5-flash-lite`): khoảng 7k token vào / 0.5k ra mỗi video 1–2 phút,
 15–25 s / job, **dưới 100đ / video**. fps 1.0 cho video ≤ 120 s, 0.5 cho video dài hơn.

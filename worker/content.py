@@ -77,10 +77,15 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
                     fallback_reason = gemini.unavailable_reason()
                     if fallback_reason is None:
                         try:
-                            run = gemini.check(video, ctx.duration, post, checklist, deadline)
+                            mime = media_mod.probe_mime(video)
+                            run = gemini.check(video, ctx.duration, post, checklist, deadline, mime_type=mime)
                             timings.update(run.timings_ms)
                         except GeminiFallback as e:
                             fallback_reason = e.reason
+                        except Exception as e:  # noqa: BLE001 - lỗi lạ của SDK / code Gemini: không làm hỏng job
+                            # Chỉ tên lớp vào kết quả; traceback vào log (SDK không đưa key vào message lỗi)
+                            log.exception("job %s: Gemini lỗi không mong đợi, chạy local", job["job_id"])
+                            fallback_reason = f"internal:{type(e).__name__}"
                 if run is None:
                     log.info("job %s chạy engine local (%s)", job["job_id"], fallback_reason)
                 _check_deadline(deadline)
