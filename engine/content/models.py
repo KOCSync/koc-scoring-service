@@ -98,20 +98,57 @@ class KeyMessage(_Base):
     sources: Sources = Field(default_factory=lambda: ["transcript", "caption"])
 
 
+class Visual(_Base):
+    """Tiêu chí về hình ảnh, mô tả tự nhiên (vd "sản phẩm xuất hiện rõ ít nhất 3 giây"). Chỉ engine gemini chấm được."""
+    type: Literal["visual"]
+    text: Annotated[str, Field(min_length=3, max_length=MAX_STR)]
+
+
+MAX_SCRIPT_POINTS = 30
+
+
+class ScriptPoint(BaseModel):
+    """Một ý trong kịch bản. meaning: đúng ý là được; verbatim: nói gần nguyên văn (cho phép khác trợ từ)."""
+    model_config = ConfigDict(extra="forbid")
+    id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.-]+$")]
+    text: Annotated[str, Field(min_length=1, max_length=MAX_STR)]
+    mode: Literal["meaning", "verbatim"] = "meaning"
+    required: bool = True
+
+
+class Script(_Base):
+    """KOC nói theo kịch bản của brand. Kết quả tổng hợp bằng code từ từng ý (check.aggregate_script)."""
+    type: Literal["script"]
+    order_required: bool = False
+    min_coverage: Annotated[float, Field(ge=0, le=1)] = 1.0
+    points: Annotated[list[ScriptPoint], Field(min_length=1, max_length=MAX_SCRIPT_POINTS)]
+
+    @field_validator("points")
+    @classmethod
+    def unique_point_ids(cls, v):
+        ids = [p.id for p in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError("id các ý trong script phải duy nhất")
+        return v
+
+
 Criterion = Annotated[
     Union[HashtagRequired, MentionRequired, DisclosureLabel, LinkOrCode, PostingWindow, DurationRange,
-          KeywordRequired, ForbiddenTerms, KeyMessage],
+          KeywordRequired, ForbiddenTerms, KeyMessage, Visual, Script],
     Field(discriminator="type"),
 ]
 
 RULE_TYPES = {"hashtag_required", "mention_required", "disclosure_label", "link_or_code", "posting_window",
               "duration_range"}
 TEXT_TYPES = {"keyword_required", "forbidden_terms", "key_message"}
+MEDIA_TYPES = {"visual", "script"}
 
 
 class Checklist(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Literal[1] = 1
+    # Thương hiệu / sản phẩm đang xét, đưa vào prompt Gemini (vd "BrandX – serum vitamin C")
+    brand_context: Annotated[str, Field(min_length=1, max_length=MAX_STR)] | None = None
     criteria: Annotated[list[Criterion], Field(min_length=1, max_length=MAX_CRITERIA)]
 
     @field_validator("criteria")
@@ -141,6 +178,20 @@ class Evidence(BaseModel):
     start: float | None = None
     end: float | None = None
     frame_time: float | None = None
+    timestamp: str | None = None      # "MM:SS" do Gemini báo
+    approx: bool | None = None        # True: mốc thời gian xấp xỉ (Gemini lệch vài giây), chỉ để tua tới
+
+
+class PointResult(BaseModel):
+    """Kết quả một ý của tiêu chí script."""
+    id: str
+    required: bool = True
+    result: Result
+    quote: str | None = None
+    timestamp: str | None = None
+    approx: bool | None = None
+    start: float | None = None
+    note: str | None = None
 
 
 class CriterionResult(BaseModel):
@@ -150,3 +201,7 @@ class CriterionResult(BaseModel):
     result: Result
     evidence: list[Evidence] = []
     detail: str | None = None
+    # Chỉ tiêu chí script
+    coverage: float | None = None
+    order_ok: bool | None = None
+    points: list[PointResult] | None = None

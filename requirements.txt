@@ -5,7 +5,7 @@ psycopg[binary]==3.2.3
 pandas==2.2.3
 numpy==2.2.1
 scikit-learn==1.6.0
-pydantic==2.10.4
+pydantic==2.12.5          # google-genai 3.6.1 cần >= 2.12.5
 # Duyệt content (worker): ASR faster-whisper (CTranslate2, không torch), embedding e5 ONNX, fuzzy, tải video
 faster-whisper==1.1.0
 requests==2.32.3          # faster-whisper import requests nhưng không khai dependency (huggingface_hub 2.x đã bỏ)
@@ -16,3 +16,5 @@ huggingface_hub==2.4.0
 av==13.1.0                # faster-whisper 1.1.0 lỗi với av >= 14 (metadata_errors); worker không dùng av để giải mã
 rapidfuzz==3.11.0
 httpx==0.28.1
+# Duyệt content bằng Gemini (xem + nghe video) — bản đã test trên VPS AI 29/11/2026. SDK dùng httpx2 bên trong.
+google-genai==3.6.1

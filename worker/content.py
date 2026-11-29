@@ -2,7 +2,13 @@
 koc-content-worker — `python -m worker.content` (cùng image với koc-api, khác command).
 
 Vòng lặp: heartbeat → (định kỳ) trả job treo về queued + xoá transcript cũ → lấy 1 job (SKIP LOCKED)
-→ tải video an toàn → ffprobe → ffmpeg audio 16kHz → faster-whisper → kiểm tiêu chí → ghi kết quả.
+→ tải video an toàn → ffprobe → chấm nội dung → kiểm tiêu chí → ghi kết quả.
+
+Chấm nội dung (tiêu chí cần xem / nghe video):
+- CONTENT_ENGINE=gemini + có GEMINI_API_KEY → Gemini xem + nghe video, 1 request / video (engine.content.gemini).
+- Không có key, CONTENT_ENGINE=local, hoặc Gemini lỗi / hết quota / chạm trần ngày → engine local
+  (ffmpeg audio 16kHz → faster-whisper → so khớp + e5). Model local load lười lần đầu cần (CONTENT_PRELOAD_LOCAL).
+Tiêu chí rule (hashtag, mention, khung ngày, độ dài, link/mã trên caption) luôn chạy bằng code.
 Luôn xoá thư mục tạm của job. Không lưu video / audio / frame.
 """
 from __future__ import annotations
@@ -19,7 +25,8 @@ from app import db
 from app.config import load_settings
 from app.content_config import ContentSettings, load_content_settings
 from engine.content import media
-from engine.content.check import Context, evaluate, excerpt, verdict
+from engine.content.check import Context, evaluate, excerpt, needs_media, verdict
+from engine.content.gemini import PROMPT_VERSION, VN, GeminiChecker, GeminiFallback, GeminiRun
 from engine.content.models import Checklist, Post
 
 log = logging.getLogger("koc_content.worker")
@@ -34,7 +41,7 @@ class JobTimeout(Exception):
 
 
 def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=None,
-            media_mod=media) -> tuple[str, dict, str | None]:
+            media_mod=media, gemini: GeminiChecker | None = None) -> tuple[str, dict, str | None]:
     """Chạy 1 job → (verdict, result, transcript đầy đủ). Ném media.InputError / TransientError / JobTimeout."""
     payload = job["payload"]
     post = Post.model_validate(payload["post"])
@@ -42,9 +49,12 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
     video_url = payload.get("video_url")
     deadline = time.monotonic() + cfg.job_timeout_sec
     timings = {"download": 0, "ffmpeg": 0, "asr": 0, "ocr": 0, "check": 0}
-    versions = {"asr": getattr(transcriber, "version", "-"), "embed": getattr(embedder, "version", "-"),
-                "ocr": getattr(ocr_reader, "version", "disabled") if cfg.ocr_enabled else "disabled"}
     ctx = Context(caption=post.caption, video_expected=video_url is not None, ocr_enabled=cfg.ocr_enabled)
+    wants_media = any(needs_media(c) for c in checklist.criteria)
+    run: GeminiRun | None = None
+    fallback_reason: str | None = None
+    if cfg.content_engine == "gemini" and gemini is None:
+        fallback_reason = "no_api_key"
 
     if video_url:
         work = Path(cfg.work_dir) / f"job-{job['job_id']}"
@@ -58,52 +68,90 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
 
             t = time.monotonic()
             ctx.duration = media_mod.probe_duration(video)
-            if ctx.duration > cfg.max_video_sec:
-                ctx.media_issue = "video quá dài"
             timings["ffmpeg"] = _ms(t)
 
-            if ctx.media_issue is None:
-                t = time.monotonic()
-                if media_mod.has_audio(video):
-                    audio = work / "audio.wav"
-                    media_mod.extract_audio(video, audio)
-                    timings["ffmpeg"] += _ms(t)
-                    t = time.monotonic()
-                    try:
-                        ctx.transcript = transcriber.transcribe(audio, deadline)
-                    except TimeoutError as e:
-                        raise JobTimeout("timeout") from e
-                    timings["asr"] = _ms(t)
+            if gemini is not None and wants_media:
+                if ctx.duration > cfg.gemini_max_video_sec:
+                    fallback_reason = "video_too_long"
                 else:
-                    ctx.transcript = []  # video không có tiếng: đã kiểm, không có lời nói
-                    timings["ffmpeg"] += _ms(t)
+                    fallback_reason = gemini.unavailable_reason()
+                    if fallback_reason is None:
+                        try:
+                            run = gemini.check(video, ctx.duration, post, checklist, deadline)
+                            timings.update(run.timings_ms)
+                        except GeminiFallback as e:
+                            fallback_reason = e.reason
+                if run is None:
+                    log.info("job %s chạy engine local (%s)", job["job_id"], fallback_reason)
                 _check_deadline(deadline)
-                if cfg.ocr_enabled and ocr_reader is not None:
-                    t = time.monotonic()
-                    frames = media_mod.extract_keyframes(video, work / "frames")
-                    ctx.ocr = ocr_reader.read(frames)
-                    timings["ocr"] = _ms(t)
+
+            if run is None:
+                _local_media(ctx, video, work, cfg, transcriber, ocr_reader, media_mod, deadline, timings)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
     t = time.monotonic()
-    results = evaluate(post, checklist, ctx, embedder=embedder, thresholds=cfg.thresholds, final=True)
+    results = evaluate(post, checklist, ctx, embedder=embedder, thresholds=cfg.thresholds, final=True,
+                       gemini=run.outcome if run else None)
     timings["check"] = _ms(t)
     v = verdict(results)
     transcript_text = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in ctx.transcript or []) or None
+    if run is not None:
+        engine_name = "gemini"
+        versions = {"gemini": cfg.gemini_model, "prompt": PROMPT_VERSION}
+        detail = {"model": cfg.gemini_model, "prompt_version": PROMPT_VERSION, "fps": run.fps,
+                  "fallback_reason": None, "tokens_in": run.tokens_in, "tokens_out": run.tokens_out,
+                  "attempts": run.attempts, "blocked": run.outcome.blocked}
+        transcript_short = run.transcript_excerpt or None
+    else:
+        engine_name = "local"
+        versions = {"asr": getattr(transcriber, "version", "-"), "embed": getattr(embedder, "version", "-"),
+                    "ocr": getattr(ocr_reader, "version", "disabled") if cfg.ocr_enabled else "disabled"}
+        detail = {"fallback_reason": fallback_reason if (video_url and wants_media) else None}
+        transcript_short = excerpt(ctx.transcript)
     result = {"criteria": [r.model_dump() for r in results], "timings_ms": timings, "model_versions": versions,
-              "transcript_excerpt": excerpt(ctx.transcript), "duration_sec": ctx.duration,
-              "media_issue": ctx.media_issue}
+              "transcript_excerpt": transcript_short, "duration_sec": ctx.duration,
+              "media_issue": ctx.media_issue, "engine": engine_name, "engine_detail": detail,
+              "summary": (run.summary or None) if run else None}
     return v, result, transcript_text
 
 
-def handle(engine, job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=None, media_mod=media) -> str:
+def _local_media(ctx: Context, video: Path, work: Path, cfg: ContentSettings, transcriber, ocr_reader, media_mod,
+                 deadline: float, timings: dict) -> None:
+    """Engine local (giai đoạn 1): ffmpeg audio → Whisper (+ OCR nếu bật)."""
+    if ctx.duration > cfg.max_video_sec:
+        ctx.media_issue = "video quá dài"
+        return
+    t = time.monotonic()
+    if media_mod.has_audio(video):
+        audio = work / "audio.wav"
+        media_mod.extract_audio(video, audio)
+        timings["ffmpeg"] += _ms(t)
+        t = time.monotonic()
+        try:
+            ctx.transcript = transcriber.transcribe(audio, deadline)
+        except TimeoutError as e:
+            raise JobTimeout("timeout") from e
+        timings["asr"] = _ms(t)
+    else:
+        ctx.transcript = []  # video không có tiếng: đã kiểm, không có lời nói
+        timings["ffmpeg"] += _ms(t)
+    _check_deadline(deadline)
+    if cfg.ocr_enabled and ocr_reader is not None:
+        t = time.monotonic()
+        frames = media_mod.extract_keyframes(video, work / "frames")
+        ctx.ocr = ocr_reader.read(frames)
+        timings["ocr"] = _ms(t)
+
+
+def handle(engine, job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=None, media_mod=media,
+           gemini: GeminiChecker | None = None) -> str:
     """Xử lý + ghi trạng thái. Trả status cuối của lần chạy (done / failed / queued)."""
     jid = job["job_id"]
     video = job["payload"].get("video_url")
     log.info("job %s bắt đầu (lần %s, video=%s)", jid, job["attempts"], media.url_fingerprint(video) if video else "-")
     try:
-        v, result, transcript = process(job, cfg, transcriber, embedder, ocr_reader, media_mod)
+        v, result, transcript = process(job, cfg, transcriber, embedder, ocr_reader, media_mod, gemini)
     except media.InputError as e:
         with engine.begin() as conn:
             content_db.fail(conn, jid, f"input: {e}")
@@ -131,7 +179,9 @@ def handle(engine, job: dict, cfg: ContentSettings, transcriber, embedder, ocr_r
         return "failed"
     with engine.begin() as conn:
         content_db.complete(conn, jid, v, result, transcript)
-    log.info("job %s xong: %s (%s)", jid, v, result["timings_ms"])
+    if gemini is not None and result.get("engine") == "gemini":
+        gemini.record_done()
+    log.info("job %s xong: %s (engine=%s, %s)", jid, v, result.get("engine"), result["timings_ms"])
     return "done"
 
 
@@ -153,19 +203,10 @@ def _beat(path: str) -> None:
 
 def _load_models(cfg: ContentSettings, stop) -> tuple:
     """Tải + load model 1 lần; lỗi (mạng / HF) thì thử lại với backoff, không crash loop."""
-    from engine.content.asr import Transcriber
-    from engine.content.embed import E5Embedder
-
     delay = 30
     while not stop():
         try:
-            transcriber = Transcriber(cfg.asr_model, cfg.asr_revision, cfg.model_dir, cfg.threads)
-            embedder = E5Embedder(cfg.embed_repo, cfg.embed_revision, cfg.model_dir, cfg.threads)
-            ocr_reader = None
-            if cfg.ocr_enabled:
-                from engine.content.ocr import OcrReader
-                ocr_reader = OcrReader()
-            return transcriber, embedder, ocr_reader
+            return _build_models(cfg)
         except Exception as e:  # noqa: BLE001
             log.error("load model lỗi (%s: %s) — thử lại sau %ss", type(e).__name__, e, delay)
             deadline = time.monotonic() + delay
@@ -174,6 +215,84 @@ def _load_models(cfg: ContentSettings, stop) -> tuple:
                 time.sleep(5)
             delay = min(delay * 2, 600)
     raise SystemExit(0)
+
+
+def _build_models(cfg: ContentSettings) -> tuple:
+    from engine.content.asr import Transcriber
+    from engine.content.embed import E5Embedder
+
+    transcriber = Transcriber(cfg.asr_model, cfg.asr_revision, cfg.model_dir, cfg.threads, cfg.asr_language)
+    embedder = E5Embedder(cfg.embed_repo, cfg.embed_revision, cfg.model_dir, cfg.threads)
+    ocr_reader = None
+    if cfg.ocr_enabled:
+        from engine.content.ocr import OcrReader
+        ocr_reader = OcrReader()
+    return transcriber, embedder, ocr_reader
+
+
+class LocalModels:
+    """Model engine local, load lười lần đầu cần (fallback) rồi giữ trong RAM. Lỗi load → job thử lại sau."""
+
+    def __init__(self, loader):
+        self._loader = loader
+        self._models: tuple | None = None
+
+    def get(self) -> tuple:
+        if self._models is None:
+            try:
+                self._models = self._loader()
+            except Exception as e:  # noqa: BLE001
+                log.error("load model local lỗi (%s) — job thử lại sau", type(e).__name__)
+                raise media.TransientError("load model local lỗi") from e
+            log.info("đã load model local (fallback)")
+        return self._models
+
+    @property
+    def loaded(self) -> bool:
+        return self._models is not None
+
+
+class LazyTranscriber:
+    def __init__(self, models: LocalModels):
+        self._m = models
+
+    @property
+    def version(self) -> str:
+        return self._m.get()[0].version if self._m.loaded else "not-loaded"
+
+    def transcribe(self, audio, deadline):
+        return self._m.get()[0].transcribe(audio, deadline)
+
+
+class LazyEmbedder:
+    def __init__(self, models: LocalModels):
+        self._m = models
+
+    @property
+    def version(self) -> str:
+        return self._m.get()[1].version if self._m.loaded else "not-loaded"
+
+    def embed_query(self, text):
+        return self._m.get()[1].embed_query(text)
+
+    def embed_passages(self, texts):
+        return self._m.get()[1].embed_passages(texts)
+
+
+def build_gemini(cfg: ContentSettings, engine) -> GeminiChecker | None:
+    """Tạo client Gemini 1 lần lúc worker start. Không có key / CONTENT_ENGINE=local → None."""
+    if not cfg.gemini_enabled:
+        return None
+    from engine.content.gemini import SdkTransport
+
+    def count_done_today() -> int:
+        with engine.begin() as conn:
+            return content_db.count_engine_done_since(conn, "gemini", content_db.start_of_day(VN))
+
+    transport = SdkTransport(cfg.gemini_api_key, cfg.gemini_model, cfg.gemini_timeout_sec)
+    return GeminiChecker(transport, cfg.gemini_model, fps=cfg.gemini_fps, fps_long=cfg.gemini_fps_long,
+                         file_timeout_sec=cfg.gemini_file_timeout_sec, max_rpm=cfg.gemini_max_rpm,
+                         max_daily_jobs=cfg.gemini_max_daily_jobs, count_done_today=count_done_today)
 
 
 def main() -> None:
@@ -193,8 +312,16 @@ def main() -> None:
     signal.signal(signal.SIGINT, _stop)
 
     _beat(cfg.heartbeat_file)
-    transcriber, embedder, ocr_reader = _load_models(cfg, lambda: stopping["flag"])
-    log.info("worker sẵn sàng (threads=%s, ocr=%s)", cfg.threads, cfg.ocr_enabled)
+    gemini = build_gemini(cfg, engine)
+    if gemini is None or cfg.preload_local:
+        transcriber, embedder, ocr_reader = _load_models(cfg, lambda: stopping["flag"])
+    else:
+        models = LocalModels(lambda: _build_models(cfg))
+        transcriber, embedder = LazyTranscriber(models), LazyEmbedder(models)
+        ocr_reader = None   # OCR chỉ dùng ở engine local; bật OCR thì đặt CONTENT_PRELOAD_LOCAL=true
+    log.info("worker sẵn sàng (engine=%s, model=%s, threads=%s, ocr=%s)",
+             "gemini" if gemini else "local", cfg.gemini_model if gemini else cfg.asr_model, cfg.threads,
+             cfg.ocr_enabled)
 
     last_maint = last_purge = 0.0
     while not stopping["flag"]:
@@ -215,7 +342,7 @@ def main() -> None:
         if job is None:
             time.sleep(cfg.poll_sec)
             continue
-        handle(engine, job, cfg, transcriber, embedder, ocr_reader)
+        handle(engine, job, cfg, transcriber, embedder, ocr_reader, gemini=gemini)
     engine.dispose()
 
 

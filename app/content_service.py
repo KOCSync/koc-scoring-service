@@ -64,5 +64,7 @@ def to_result(job: dict) -> ContentCheckResult:
         criteria=[CriterionResult(**c) for c in res.get("criteria", [])],
         rule_precheck=[CriterionResult(**c) for c in res.get("rule_precheck", [])],
         transcript_excerpt=res.get("transcript_excerpt"), timings_ms=res.get("timings_ms", {}),
-        model_versions=res.get("model_versions", {}), error=job.get("error"), attempts=job.get("attempts") or 0,
+        model_versions=res.get("model_versions", {}), engine=res.get("engine"),
+        engine_detail=res.get("engine_detail") or {}, summary=res.get("summary"),
+        error=job.get("error"), attempts=job.get("attempts") or 0,
         extra={k: v for k, v in res.items() if k in ("duration_sec", "media_issue")})

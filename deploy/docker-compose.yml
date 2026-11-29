@@ -73,6 +73,20 @@ services:
       CONTENT_FUZZY_REVIEW: ${CONTENT_FUZZY_REVIEW:-75}
       CONTENT_OCR_ENABLED: "false"
       CONTENT_TRANSCRIPT_DAYS: ${CONTENT_TRANSCRIPT_DAYS:-90}
+      # Gemini xem + nghe video (engine mặc định). Không có key → engine local (Whisper + e5).
+      # Dùng ":-" (cho phép rỗng): .env thiếu biến thì deploy vẫn chạy. Key nằm trong /opt/koc-ai/.env, không commit.
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      CONTENT_ENGINE: ${CONTENT_ENGINE:-gemini}
+      GEMINI_FPS: ${GEMINI_FPS:-1.0}
+      GEMINI_FPS_LONG: ${GEMINI_FPS_LONG:-0.5}
+      GEMINI_TIMEOUT_SEC: ${GEMINI_TIMEOUT_SEC:-180}
+      GEMINI_FILE_TIMEOUT_SEC: ${GEMINI_FILE_TIMEOUT_SEC:-120}
+      GEMINI_MAX_RPM: ${GEMINI_MAX_RPM:-10}
+      GEMINI_MAX_DAILY_JOBS: ${GEMINI_MAX_DAILY_JOBS:-200}
+      GEMINI_MAX_VIDEO_SEC: ${GEMINI_MAX_VIDEO_SEC:-600}
+      CONTENT_PRELOAD_LOCAL: ${CONTENT_PRELOAD_LOCAL:-false}
+      CONTENT_ASR_LANGUAGE: ${CONTENT_ASR_LANGUAGE:-vi}
     volumes:
       - models:/models
     # Heartbeat do worker ghi mỗi vòng lặp (kể cả lúc đang tải model)

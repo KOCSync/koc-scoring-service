@@ -20,13 +20,17 @@ from rapidfuzz import fuzz
 
 from engine.content.models import (ALL_SOURCES, Checklist, CriterionResult, DisclosureLabel, DurationRange,
                                    Evidence, ForbiddenTerms, HashtagRequired, KeyMessage, KeywordRequired,
-                                   LinkOrCode, MentionRequired, Post, PostingWindow)
+                                   LinkOrCode, MentionRequired, PointResult, Post, PostingWindow, Script, Visual)
 from engine.content.normalize import (find_phrase, hashtags_in, mentions_in, norm, strip_accents, tag_key,
                                       urls_in, variants)
 
 EXCERPT = 160
+GEMINI_EXCERPT = 400
 MIN_FUZZY_LEN = 4        # cụm ngắn hơn chỉ so chính xác (fuzzy cụm ngắn quá nhiễu)
 MAX_WINDOWS = 400
+# Trợ từ cuối câu được bỏ qua khi so "verbatim" (sau khi bỏ dấu): nha / nhé / ạ / nhỉ / nè ...
+PARTICLES = {"nha", "nhe", "nhen", "a", "nhi", "ne", "ha", "na"}
+LOCAL_VISUAL_DETAIL = "cần xem hình, engine local không hỗ trợ"
 
 
 @dataclass(frozen=True)
@@ -97,18 +101,69 @@ class _Outcome:
     result: str
     evidence: list[Evidence] = field(default_factory=list)
     detail: str | None = None
+    extra: dict = field(default_factory=dict)   # coverage / order_ok / points (tiêu chí script)
+
+
+# ------------------------------------------------------------------------------------- kết quả Gemini
+
+
+@dataclass(frozen=True)
+class GeminiVerdict:
+    """Kết quả 1 tiêu chí do Gemini trả (đã hậu kiểm kiểu dữ liệu trong engine.content.gemini)."""
+    verdict: str                 # pass | fail | uncertain
+    evidence: str = ""
+    quote: str = ""
+    source: str = "none"         # audio | visual | onscreen_text | none
+    timestamp: str = ""          # "MM:SS", xấp xỉ
+
+
+@dataclass(frozen=True)
+class GeminiPoint:
+    verdict: str
+    quote: str = ""
+    timestamp: str = ""
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class GeminiScript:
+    order_ok: bool
+    points: dict[str, GeminiPoint]
+
+
+@dataclass
+class GeminiOutcome:
+    """Gemini xem + nghe video 1 lần cho mọi tiêu chí nội dung. blocked = Gemini chặn (SAFETY)."""
+    criteria: dict[str, GeminiVerdict] = field(default_factory=dict)
+    scripts: dict[str, GeminiScript] = field(default_factory=dict)
+    blocked: bool = False
+
+
+def needs_media(c) -> bool:
+    """Tiêu chí cần xem / nghe video (gửi Gemini, hoặc ASR khi chạy local)."""
+    if isinstance(c, (Visual, Script, DisclosureLabel)):
+        return True
+    if isinstance(c, (KeywordRequired, ForbiddenTerms, KeyMessage)):
+        return any(s != "caption" for s in c.sources)
+    return False
 
 
 # ---------------------------------------------------------------------------------------------- entry
 
 
 def evaluate(post: Post, checklist: Checklist, ctx: Context, embedder: Embedder | None = None,
-             thresholds: Thresholds = Thresholds(), final: bool = True) -> list[CriterionResult | None]:
+             thresholds: Thresholds = Thresholds(), final: bool = True,
+             gemini: GeminiOutcome | None = None) -> list[CriterionResult | None]:
+    """gemini != None: tiêu chí nội dung lấy từ Gemini (+ hậu kiểm bằng rule caption); rule vẫn chạy bằng code."""
     out: list[CriterionResult | None] = []
     for c in checklist.criteria:
-        o = _evaluate_one(c, post, ctx, embedder, thresholds, final)
+        if gemini is not None and needs_media(c):
+            o = _from_gemini(c, post, gemini)
+        else:
+            o = _evaluate_one(c, post, ctx, embedder, thresholds, final)
         out.append(None if o is None else CriterionResult(
-            id=c.id, type=c.type, required=c.required, result=o.result, evidence=o.evidence[:10], detail=o.detail))
+            id=c.id, type=c.type, required=c.required, result=o.result, evidence=o.evidence[:10], detail=o.detail,
+            **o.extra))
     return out
 
 
@@ -134,6 +189,12 @@ def _evaluate_one(c, post: Post, ctx: Context, embedder, th: Thresholds, final: 
         return _window(c, post)
     if isinstance(c, DurationRange):
         return _duration(c, post, ctx, final)
+    if isinstance(c, (Visual, Script)):
+        if not final and ctx.video_expected:
+            return None   # đợi worker
+        if isinstance(c, Visual):
+            return _Outcome("uncertain", detail=_media_detail(ctx) or LOCAL_VISUAL_DETAIL)
+        return _script_local(c, ctx, embedder, th)
     # Tiêu chí text cần transcript (nếu có video) → đợi worker
     if not final and ctx.video_expected and any(s != "caption" and not ctx.skipped(s) for s in c.sources):
         return None
@@ -165,7 +226,7 @@ def _mentions(c: MentionRequired, post: Post) -> _Outcome:
     return _Outcome("pass", [Evidence(source="caption", text=" ".join("@" + tag_key(v) for v in c.values))])
 
 
-def _disclosure(c: DisclosureLabel, post: Post, ctx: Context, final: bool) -> _Outcome | None:
+def _disclosure_caption(c: DisclosureLabel, post: Post) -> _Outcome | None:
     tags = {tag_key(h) for h in post.hashtags} | set(hashtags_in(post.caption))
     for v in c.values:
         if v.strip().startswith("#"):
@@ -175,6 +236,13 @@ def _disclosure(c: DisclosureLabel, post: Post, ctx: Context, final: bool) -> _O
             span = find_phrase(v, post.caption or "")
             if span:
                 return _Outcome("pass", [Evidence(source="caption", text=_snip(post.caption, span))])
+    return None
+
+
+def _disclosure(c: DisclosureLabel, post: Post, ctx: Context, final: bool) -> _Outcome | None:
+    on_caption = _disclosure_caption(c, post)
+    if on_caption:
+        return on_caption
     # Caption không có: nhãn có thể nói / hiện trong video
     for piece in _media_pieces(ctx):
         for v in c.values:
@@ -300,6 +368,150 @@ def _key_message(c: KeyMessage, ctx: Context, embedder: Embedder | None, th: Thr
     return _Outcome("fail", ev, detail=detail + f" < {th.sim_review}")
 
 
+# ---------------------------------------------------------------------------------------------- script
+
+
+def aggregate_script(c: Script, points: list[PointResult], order_ok: bool | None) -> _Outcome:
+    """Kết quả tiêu chí script tính bằng code từ từng ý (không để model tự kết luận):
+    ý required uncertain → uncertain; tỉ lệ ý required pass < min_coverage → fail;
+    order_required mà sai thứ tự → uncertain (mốc thời gian chỉ xấp xỉ, để người duyệt xem); còn lại pass."""
+    required = [p for p in points if p.required]
+    base = required or points
+    passed = sum(p.result == "pass" for p in base)
+    coverage = round(passed / len(base), 3) if base else 1.0
+    extra = {"coverage": coverage, "order_ok": order_ok, "points": points}
+    if any(p.result == "uncertain" for p in required):
+        return _Outcome("uncertain", detail="có ý chưa chắc chắn, cần người xem", extra=extra)
+    if coverage < c.min_coverage:
+        return _Outcome("fail", detail=f"đạt {passed}/{len(base)} ý bắt buộc (cần {c.min_coverage:.0%})",
+                        extra=extra)
+    if c.order_required and order_ok is False:
+        return _Outcome("uncertain", detail="các ý không đúng thứ tự kịch bản, cần người xem", extra=extra)
+    return _Outcome("pass", extra=extra)
+
+
+def _script_local(c: Script, ctx: Context, embedder: Embedder | None, th: Thresholds) -> _Outcome:
+    """Engine local: meaning → e5 như key_message; verbatim → rapidfuzz partial_ratio; thứ tự theo start segment."""
+    if ctx.transcript is None:
+        detail = _media_detail(ctx) or "chưa có lời nói để kiểm"
+        points = [PointResult(id=p.id, required=p.required, result="uncertain", note=detail) for p in c.points]
+        return _Outcome("uncertain", detail=detail, extra={"coverage": 0.0, "order_ok": None, "points": points})
+    pieces = _pieces(ctx, ["transcript"])
+    windows = _windows(pieces)
+    points: list[PointResult] = []
+    for p in c.points:
+        points.append(_verbatim_point(p, windows, th) if p.mode == "verbatim"
+                      else _meaning_point(p, pieces, windows, embedder, th))
+    starts = [x.start for x in points if x.result == "pass" and x.start is not None]
+    order_ok = all(a <= b for a, b in zip(starts, starts[1:]))
+    return aggregate_script(c, points, order_ok)
+
+
+def _verbatim_point(p, windows: list[_Piece], th: Thresholds) -> PointResult:
+    target = _drop_particles(p.text)
+    if not windows or not target:
+        return PointResult(id=p.id, required=p.required, result="fail", note="không có lời nói")
+    best, best_w = 0.0, None
+    for w in windows:
+        score = fuzz.partial_ratio(target, _drop_particles(w.text))
+        if score > best:
+            best, best_w = score, w
+    note = f"fuzzy={best:.0f}"
+    if best >= th.fuzzy_pass:
+        return PointResult(id=p.id, required=p.required, result="pass", quote=best_w.text[:EXCERPT],
+                           start=best_w.start, note=note)
+    if best >= th.fuzzy_review:
+        return PointResult(id=p.id, required=p.required, result="uncertain", quote=best_w.text[:EXCERPT],
+                           start=best_w.start, note=note)
+    return PointResult(id=p.id, required=p.required, result="fail", note=note)
+
+
+def _meaning_point(p, pieces: list[_Piece], windows: list[_Piece], embedder: Embedder | None,
+                   th: Thresholds) -> PointResult:
+    for piece in pieces:
+        span = find_phrase(p.text, piece.text)
+        if span:
+            return PointResult(id=p.id, required=p.required, result="pass", quote=_snip(piece.text, span),
+                               start=piece.start, note="khớp nguyên văn")
+    if not windows:
+        return PointResult(id=p.id, required=p.required, result="fail", note="không có lời nói")
+    if embedder is None:
+        return PointResult(id=p.id, required=p.required, result="uncertain", note="chưa có embedding")
+    sims = embedder.embed_passages([w.text for w in windows]) @ embedder.embed_query(p.text)
+    i = int(np.argmax(sims))
+    best, w = float(sims[i]), windows[i]
+    note = f"best_sim={best:.2f}"
+    if best >= th.sim_pass:
+        return PointResult(id=p.id, required=p.required, result="pass", quote=w.text[:EXCERPT], start=w.start,
+                           note=note)
+    if best >= th.sim_review:
+        return PointResult(id=p.id, required=p.required, result="uncertain", quote=w.text[:EXCERPT],
+                           start=w.start, note=note)
+    return PointResult(id=p.id, required=p.required, result="fail", note=note)
+
+
+def _drop_particles(text: str) -> str:
+    words = re.findall(r"\w+", strip_accents(norm(text)))
+    return " ".join(w for w in words if w not in PARTICLES)
+
+
+# ---------------------------------------------------------------------------------------------- gemini
+
+
+def _from_gemini(c, post: Post, g: GeminiOutcome) -> _Outcome:
+    """Tiêu chí nội dung từ Gemini + hậu kiểm: rule trên caption thắng khi khớp chính xác."""
+    if isinstance(c, DisclosureLabel):
+        on_caption = _disclosure_caption(c, post)
+        if on_caption:
+            return on_caption
+    if isinstance(c, Script):
+        return _script_from_gemini(c, g)
+    if g.blocked:
+        return _Outcome("uncertain", detail="gemini chặn nội dung")
+    v = g.criteria.get(c.id)
+    if v is None:
+        return _Outcome("uncertain", detail="gemini không trả kết quả")
+    ev = [_gemini_evidence(v)] if (v.evidence or v.quote) else []
+    caption = post.caption or ""
+    if isinstance(c, ForbiddenTerms) and "caption" in c.sources:
+        hits = [Evidence(source="caption", text=_snip(caption, span))
+                for term in c.values if (span := find_phrase(term, caption))]
+        if hits:
+            return _Outcome("fail", hits + ev, detail="có từ cấm trong caption")
+    if v.verdict != "pass" and "caption" in getattr(c, "sources", []):
+        terms = c.any_of if isinstance(c, KeywordRequired) else [c.text] if isinstance(c, KeyMessage) else []
+        for term in terms:
+            span = find_phrase(term, caption)
+            if span:
+                return _Outcome("pass", [Evidence(source="caption", text=_snip(caption, span))] + ev,
+                                detail="khớp chính xác trong caption")
+    return _Outcome(v.verdict, ev, detail=f"gemini ({v.source})" if v.source and v.source != "none" else "gemini")
+
+
+def _script_from_gemini(c: Script, g: GeminiOutcome) -> _Outcome:
+    s = None if g.blocked else g.scripts.get(c.id)
+    note_missing = "gemini chặn nội dung" if g.blocked else "gemini không trả kết quả"
+    points: list[PointResult] = []
+    for p in c.points:
+        gp = s.points.get(p.id) if s else None
+        if gp is None:
+            points.append(PointResult(id=p.id, required=p.required, result="uncertain", note=note_missing))
+        else:
+            points.append(PointResult(id=p.id, required=p.required, result=gp.verdict, quote=gp.quote or None,
+                                      timestamp=gp.timestamp or None, approx=True if gp.timestamp else None,
+                                      note=gp.note or None))
+    return aggregate_script(c, points, s.order_ok if s else None)
+
+
+def _gemini_evidence(v: GeminiVerdict) -> Evidence:
+    text = v.evidence
+    if v.quote:
+        text = f'{text} — "{v.quote}"' if text else f'"{v.quote}"'
+    source = v.source if v.source and v.source != "none" else "gemini"
+    return Evidence(source=source, text=text[:GEMINI_EXCERPT], timestamp=v.timestamp or None,
+                    approx=True if v.timestamp else None)
+
+
 # ---------------------------------------------------------------------------------------------- helpers
 
 
@@ -383,4 +595,5 @@ def excerpt(transcript: list[Segment] | None, limit: int = 300) -> str | None:
     return " ".join(s.text.strip() for s in transcript)[:limit]
 
 
-__all__ = ["Context", "Segment", "OcrItem", "Thresholds", "Embedder", "evaluate", "verdict", "excerpt", "variants"]
+__all__ = ["Context", "Segment", "OcrItem", "Thresholds", "Embedder", "evaluate", "verdict", "excerpt", "variants",
+           "GeminiOutcome", "GeminiVerdict", "GeminiScript", "GeminiPoint", "needs_media", "aggregate_script"]

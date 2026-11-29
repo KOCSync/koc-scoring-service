@@ -126,6 +126,20 @@ def requeue_stale(conn: Connection, older_than: timedelta) -> int:
                                 updated_by=CREATED_BY_WORKER)).rowcount
 
 
+def count_engine_done_since(conn: Connection, engine_name: str, since: datetime) -> int:
+    """Số job done chấm bằng engine_name (result.engine) từ mốc since. Không có finished_at → dùng updated_at."""
+    c = content_jobs.c
+    # as_string(): Postgres result->>'engine', SQLite json_extract — cùng 1 câu cho cả test lẫn production
+    return conn.execute(sa.select(sa.func.count()).select_from(content_jobs).where(
+        c.status == "done", c.updated_at >= since, c.result["engine"].as_string() == engine_name)).scalar() or 0
+
+
+def start_of_day(tz, now: datetime | None = None) -> datetime:
+    """0h hôm nay theo múi giờ tz (vd Asia/Ho_Chi_Minh), trả về UTC."""
+    local = (now or datetime.now(timezone.utc)).astimezone(tz)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+
+
 def purge_transcripts(conn: Connection, older_than_days: int) -> int:
     c = content_jobs.c
     cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
