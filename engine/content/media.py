@@ -127,6 +127,31 @@ def parse_probe(stdout: bytes | str) -> float:
         raise InputError("không đọc được độ dài video") from e
 
 
+# ffprobe format_name → mime type Gemini nhận. mov và mp4 cùng format_name "mov,mp4,m4a,3gp,3g2,mj2".
+_MIME_BY_FORMAT = (("mp4", "video/mp4"), ("mov", "video/mp4"), ("webm", "video/webm"), ("matroska", "video/webm"),
+                   ("avi", "video/avi"), ("flv", "video/x-flv"), ("mpeg", "video/mpeg"), ("asf", "video/wmv"))
+DEFAULT_MIME = "video/mp4"
+
+
+def mime_from_format(format_name: str | None) -> str:
+    names = {n.strip().lower() for n in (format_name or "").split(",") if n.strip()}
+    for key, mime in _MIME_BY_FORMAT:
+        if key in names:
+            return mime
+    return DEFAULT_MIME
+
+
+def probe_mime(path: Path, timeout: float = 60) -> str:
+    """Mime type theo nội dung thật (file tải về không có đuôi). Không đọc được → video/mp4."""
+    try:
+        r = _run(["ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "json", str(path)], timeout)
+        if r.returncode != 0:
+            return DEFAULT_MIME
+        return mime_from_format((json.loads(r.stdout or "{}").get("format") or {}).get("format_name"))
+    except (OSError, ValueError, TransientError):
+        return DEFAULT_MIME
+
+
 def has_audio(path: Path, timeout: float = 60) -> bool:
     r = _run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
               "-of", "csv=p=0", str(path)], timeout)

@@ -78,6 +78,8 @@ def load_content_settings() -> ContentSettings:
         fuzzy_review=_num("CONTENT_FUZZY_REVIEW", 75, 0, 100),
         sim_pass=_num("CONTENT_SIM_PASS", 0.85, 0, 1),
         sim_review=_num("CONTENT_SIM_REVIEW", 0.78, 0, 1),
+        local_strict=_bool("CONTENT_LOCAL_STRICT", False),
+        script_local_pass=_bool("CONTENT_SCRIPT_LOCAL_PASS", False),
     )
     if th.fuzzy_review > th.fuzzy_pass or th.sim_review > th.sim_pass:
         raise RuntimeError("Ngưỡng *_REVIEW phải <= *_PASS")

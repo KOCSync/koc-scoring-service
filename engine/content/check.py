@@ -75,6 +75,15 @@ class Thresholds:
     fuzzy_review: float = 75
     sim_pass: float = 0.85
     sim_review: float = 0.78
+    # Engine local (Whisper hay nghe sai từ mượn, vd "swatch" → "soát"): không khớp trên transcript / OCR
+    # → uncertain thay vì fail. True = đánh fail như cũ (CONTENT_LOCAL_STRICT).
+    local_strict: bool = False
+    # Ý "meaning" của script chấm bằng e5: similarity tiếng Việt cao sẵn (0.85–0.9) nên mặc định tối đa uncertain.
+    # True khi đã calibrate (CONTENT_SCRIPT_LOCAL_PASS).
+    script_local_pass: bool = False
+
+
+ASR_HINT = " (ASR có thể nghe sai)"
 
 
 class Embedder(Protocol):
@@ -312,7 +321,11 @@ def _keyword(c: KeywordRequired, ctx: Context, th: Thresholds) -> _Outcome:
     if missing:
         return _Outcome("uncertain", detail="không thấy trong nguồn đã có; chưa kiểm: " + ", ".join(missing)
                         + _issue_suffix(ctx))
-    return _Outcome("fail", detail=f"không thấy từ khoá ({', '.join(c.any_of)})")
+    detail = f"không thấy từ khoá ({', '.join(c.any_of)})"
+    if not th.local_strict and _checked_media(ctx, c.sources):
+        # Chỉ kiểm được trên lời nói / chữ trên hình mà không khớp: không tự đánh trượt (ASR có thể nghe sai)
+        return _Outcome("uncertain", detail=detail + ASR_HINT)
+    return _Outcome("fail", detail=detail)
 
 
 def _forbidden(c: ForbiddenTerms, ctx: Context, th: Thresholds) -> _Outcome:
@@ -423,6 +436,10 @@ def _verbatim_point(p, windows: list[_Piece], th: Thresholds) -> PointResult:
     if best >= th.fuzzy_review:
         return PointResult(id=p.id, required=p.required, result="uncertain", quote=best_w.text[:EXCERPT],
                            start=best_w.start, note=note)
+    if not th.local_strict:
+        # Có lời nói nhưng không khớp: không tự đánh trượt, để người duyệt xem đoạn gần nhất
+        return PointResult(id=p.id, required=p.required, result="uncertain", quote=best_w.text[:EXCERPT],
+                           start=best_w.start, note=note + ASR_HINT)
     return PointResult(id=p.id, required=p.required, result="fail", note=note)
 
 
@@ -441,12 +458,13 @@ def _meaning_point(p, pieces: list[_Piece], windows: list[_Piece], embedder: Emb
     i = int(np.argmax(sims))
     best, w = float(sims[i]), windows[i]
     note = f"best_sim={best:.2f}"
-    if best >= th.sim_pass:
+    if best >= th.sim_pass and th.script_local_pass:
         return PointResult(id=p.id, required=p.required, result="pass", quote=w.text[:EXCERPT], start=w.start,
                            note=note)
-    if best >= th.sim_review:
+    if best >= th.sim_review or not th.local_strict:
+        # e5 local chưa calibrate cho tiếng Việt: tối đa uncertain, người duyệt xem lời trích
         return PointResult(id=p.id, required=p.required, result="uncertain", quote=w.text[:EXCERPT],
-                           start=w.start, note=note)
+                           start=w.start, note=note + ("" if best >= th.sim_review else ASR_HINT))
     return PointResult(id=p.id, required=p.required, result="fail", note=note)
 
 
@@ -528,6 +546,11 @@ def _pieces(ctx: Context, sources: list[str]) -> list[_Piece]:
 
 def _media_pieces(ctx: Context) -> list[_Piece]:
     return [p for p in _pieces(ctx, ALL_SOURCES) if p.source != "caption"]
+
+
+def _checked_media(ctx: Context, sources: list[str]) -> bool:
+    """Đã kiểm trên lời nói / chữ trên hình (nguồn khác caption, có dữ liệu, không bị tắt)."""
+    return any(s != "caption" and not ctx.skipped(s) and ctx.available(s) for s in sources)
 
 
 def _missing_sources(ctx: Context, sources: list[str]) -> list[str]:

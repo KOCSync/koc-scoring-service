@@ -87,6 +87,9 @@ services:
       GEMINI_MAX_VIDEO_SEC: ${GEMINI_MAX_VIDEO_SEC:-600}
       CONTENT_PRELOAD_LOCAL: ${CONTENT_PRELOAD_LOCAL:-false}
       CONTENT_ASR_LANGUAGE: ${CONTENT_ASR_LANGUAGE:-vi}
+      # Engine local: không khớp trên lời nói → uncertain (false) hay fail (true); ý "meaning" của script được pass
+      CONTENT_LOCAL_STRICT: ${CONTENT_LOCAL_STRICT:-false}
+      CONTENT_SCRIPT_LOCAL_PASS: ${CONTENT_SCRIPT_LOCAL_PASS:-false}
     volumes:
       - models:/models
     # Heartbeat do worker ghi mỗi vòng lặp (kể cả lúc đang tải model)
