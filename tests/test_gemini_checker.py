@@ -1,6 +1,7 @@
 """GeminiChecker + hậu kiểm + tiêu chí visual / script. Transport giả, không gọi mạng."""
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -107,7 +108,9 @@ class FakeTransport:
 
 class Clock:
     def __init__(self):
-        self.t = 1000.0
+        # Bắt đầu từ monotonic thật: worker tính deadline bằng time.monotonic(), hai đồng hồ phải cùng gốc
+        # (runner CI mới bật có monotonic nhỏ → gốc cố định 1000 làm deadline "đã qua").
+        self.t = time.monotonic()
         self.slept = []
 
     def __call__(self):
