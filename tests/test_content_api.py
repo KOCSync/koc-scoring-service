@@ -109,6 +109,11 @@ class FakeMedia:
     def probe_mime(self, path):
         return "video/mp4"
 
+    def probe(self, path):
+        if getattr(self, "image_mime", None):
+            return media.MediaInfo(kind="image", duration=None, mime=self.image_mime)
+        return media.MediaInfo(kind="video", duration=self.duration, mime="video/mp4")
+
     def has_audio(self, path):
         return True
 

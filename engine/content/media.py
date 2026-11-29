@@ -13,6 +13,7 @@ import ipaddress
 import json
 import socket
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -111,6 +112,40 @@ def probe_duration(path: Path, timeout: float = 60) -> float:
     if r.returncode != 0:
         raise InputError("không đọc được file video (ffprobe)")
     return parse_probe(r.stdout)
+
+
+@dataclass(frozen=True)
+class MediaInfo:
+    kind: str                 # "video" | "image"
+    duration: float | None    # None với ảnh
+    mime: str                 # mime gửi Gemini (file tải về không có đuôi)
+
+
+# Ảnh: ffprobe đọc file không đuôi bằng demuxer *_pipe (không có duration); có đuôi thì image2
+_IMAGE_FORMATS = {"image2", "png_pipe", "jpeg_pipe", "webp_pipe", "bmp_pipe"}
+_IMAGE_MIME_BY_CODEC = {"png": "image/png", "mjpeg": "image/jpeg", "webp": "image/webp"}
+
+
+def probe(path: Path, timeout: float = 60) -> MediaInfo:
+    """1 lần ffprobe → ảnh hay video, độ dài (video), mime type theo nội dung thật."""
+    r = _run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)], timeout)
+    if r.returncode != 0:
+        raise InputError("không đọc được file (ffprobe)")
+    return parse_media(r.stdout)
+
+
+def parse_media(stdout: bytes | str) -> MediaInfo:
+    data = json.loads(stdout or "{}")
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    names = {n.strip().lower() for n in (fmt.get("format_name") or "").split(",") if n.strip()}
+    if names & _IMAGE_FORMATS:
+        codec = next((s.get("codec_name") for s in streams if s.get("codec_type") == "video"), None)
+        mime = _IMAGE_MIME_BY_CODEC.get(codec or "")
+        if mime is None:
+            raise InputError(f"định dạng ảnh không hỗ trợ ({codec or 'không rõ'}) — chỉ nhận JPG, PNG, WebP")
+        return MediaInfo(kind="image", duration=None, mime=mime)
+    return MediaInfo(kind="video", duration=parse_probe(stdout), mime=mime_from_format(fmt.get("format_name")))
 
 
 def parse_probe(stdout: bytes | str) -> float:

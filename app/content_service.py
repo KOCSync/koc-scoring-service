@@ -67,4 +67,4 @@ def to_result(job: dict) -> ContentCheckResult:
         model_versions=res.get("model_versions", {}), engine=res.get("engine"),
         engine_detail=res.get("engine_detail") or {}, summary=res.get("summary"),
         error=job.get("error"), attempts=job.get("attempts") or 0,
-        extra={k: v for k, v in res.items() if k in ("duration_sec", "media_issue")})
+        extra={k: v for k, v in res.items() if k in ("duration_sec", "media_issue", "media_kind")})

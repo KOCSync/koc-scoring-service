@@ -31,6 +31,7 @@ MAX_WINDOWS = 400
 # Trợ từ cuối câu được bỏ qua khi so "verbatim" (sau khi bỏ dấu): nha / nhé / ạ / nhỉ / nè ...
 PARTICLES = {"nha", "nhe", "nhen", "a", "nhi", "ne", "ha", "na"}
 LOCAL_VISUAL_DETAIL = "cần xem hình, engine local không hỗ trợ"
+IMAGE_NO_SPEECH = "ảnh không có lời nói — tiêu chí kịch bản không áp dụng"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,7 @@ class Context:
     video_expected: bool = False     # request có video_url
     duration: float | None = None    # đo bằng ffprobe
     media_issue: str | None = None   # vd "video quá dài" → tiêu chí cần video thành uncertain
+    media_kind: str | None = None    # "video" | "image" sau khi ffprobe (None: chưa tải / không có file)
 
     def available(self, source: str) -> bool:
         if source == "caption":
@@ -166,7 +168,9 @@ def evaluate(post: Post, checklist: Checklist, ctx: Context, embedder: Embedder 
     """gemini != None: tiêu chí nội dung lấy từ Gemini (+ hậu kiểm bằng rule caption); rule vẫn chạy bằng code."""
     out: list[CriterionResult | None] = []
     for c in checklist.criteria:
-        if gemini is not None and needs_media(c):
+        if ctx.media_kind == "image" and isinstance(c, Script):
+            o = _script_not_applicable(c)
+        elif gemini is not None and needs_media(c):
             o = _from_gemini(c, post, gemini)
         else:
             o = _evaluate_one(c, post, ctx, embedder, thresholds, final)
@@ -292,6 +296,8 @@ def _window(c: PostingWindow, post: Post) -> _Outcome:
 
 def _duration(c: DurationRange, post: Post, ctx: Context, final: bool) -> _Outcome | None:
     d = post.duration_sec if post.duration_sec is not None else ctx.duration
+    if d is None and ctx.media_kind == "image":
+        return _Outcome("uncertain", detail="bài nộp là ảnh, không có độ dài")
     if d is None:
         if ctx.video_expected and not final:
             return None
@@ -401,6 +407,13 @@ def aggregate_script(c: Script, points: list[PointResult], order_ok: bool | None
     if c.order_required and order_ok is False:
         return _Outcome("uncertain", detail="các ý không đúng thứ tự kịch bản, cần người xem", extra=extra)
     return _Outcome("pass", extra=extra)
+
+
+def _script_not_applicable(c: Script) -> _Outcome:
+    points = [PointResult(id=p.id, required=p.required, result="uncertain", note=IMAGE_NO_SPEECH) for p in c.points]
+    o = aggregate_script(c, points, None)
+    o.result, o.detail = "uncertain", IMAGE_NO_SPEECH   # không áp dụng ≠ trượt, kể cả khi mọi ý đều không bắt buộc
+    return o
 
 
 def _script_local(c: Script, ctx: Context, embedder: Embedder | None, th: Thresholds) -> _Outcome:

@@ -26,7 +26,7 @@ from app.config import load_settings
 from app.content_config import ContentSettings, load_content_settings
 from engine.content import media
 from engine.content.check import Context, evaluate, excerpt, needs_media, verdict
-from engine.content.gemini import PROMPT_VERSION, VN, GeminiChecker, GeminiFallback, GeminiRun
+from engine.content.gemini import VN, GeminiChecker, GeminiFallback, GeminiRun
 from engine.content.models import Checklist, Post
 
 log = logging.getLogger("koc_content.worker")
@@ -67,18 +67,19 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
             _check_deadline(deadline)
 
             t = time.monotonic()
-            ctx.duration = media_mod.probe_duration(video)
+            info = media_mod.probe(video)          # ảnh hay video + độ dài + mime theo nội dung thật
+            ctx.duration, ctx.media_kind = info.duration, info.kind
             timings["ffmpeg"] = _ms(t)
 
             if gemini is not None and wants_media:
-                if ctx.duration > cfg.gemini_max_video_sec:
+                if info.kind == "video" and ctx.duration > cfg.gemini_max_video_sec:
                     fallback_reason = "video_too_long"
                 else:
                     fallback_reason = gemini.unavailable_reason()
                     if fallback_reason is None:
                         try:
-                            mime = media_mod.probe_mime(video)
-                            run = gemini.check(video, ctx.duration, post, checklist, deadline, mime_type=mime)
+                            run = gemini.check(video, ctx.duration, post, checklist, deadline, mime_type=info.mime,
+                                               media_kind=info.kind)
                             timings.update(run.timings_ms)
                         except GeminiFallback as e:
                             fallback_reason = e.reason
@@ -91,7 +92,11 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
                 _check_deadline(deadline)
 
             if run is None:
-                _local_media(ctx, video, work, cfg, transcriber, ocr_reader, media_mod, deadline, timings)
+                if info.kind == "image":
+                    # Engine local không đọc được ảnh (không lời nói, OCR tắt) → tiêu chí nội dung uncertain
+                    ctx.media_issue = "ảnh — engine local không đọc được nội dung ảnh"
+                else:
+                    _local_media(ctx, video, work, cfg, transcriber, ocr_reader, media_mod, deadline, timings)
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
@@ -103,8 +108,8 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
     transcript_text = "\n".join(f"[{s.start:.1f}-{s.end:.1f}] {s.text}" for s in ctx.transcript or []) or None
     if run is not None:
         engine_name = "gemini"
-        versions = {"gemini": cfg.gemini_model, "prompt": PROMPT_VERSION}
-        detail = {"model": cfg.gemini_model, "prompt_version": PROMPT_VERSION, "fps": run.fps,
+        versions = {"gemini": cfg.gemini_model, "prompt": run.prompt_version}
+        detail = {"model": cfg.gemini_model, "prompt_version": run.prompt_version, "fps": run.fps,
                   "fallback_reason": None, "tokens_in": run.tokens_in, "tokens_out": run.tokens_out,
                   "attempts": run.attempts, "blocked": run.outcome.blocked}
         transcript_short = run.transcript_excerpt or None
@@ -116,7 +121,8 @@ def process(job: dict, cfg: ContentSettings, transcriber, embedder, ocr_reader=N
         transcript_short = excerpt(ctx.transcript)
     result = {"criteria": [r.model_dump() for r in results], "timings_ms": timings, "model_versions": versions,
               "transcript_excerpt": transcript_short, "duration_sec": ctx.duration,
-              "media_issue": ctx.media_issue, "engine": engine_name, "engine_detail": detail,
+              "media_issue": ctx.media_issue, "media_kind": ctx.media_kind, "engine": engine_name,
+              "engine_detail": detail,
               "summary": (run.summary or None) if run else None}
     return v, result, transcript_text
 
