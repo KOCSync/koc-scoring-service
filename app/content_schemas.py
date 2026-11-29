@@ -46,6 +46,11 @@ class ContentCheckResult(BaseModel):
     transcript_excerpt: str | None = None
     timings_ms: dict[str, int] = {}
     model_versions: dict[str, str] = {}
+    # Engine chấm nội dung: gemini | local (None với job chỉ có rule, xong ngay lúc nộp)
+    engine: Literal["gemini", "local"] | None = None
+    # model, prompt_version, fps, fallback_reason, tokens_in, tokens_out, attempts, blocked
+    engine_detail: dict[str, Any] = {}
+    summary: str | None = None
     error: str | None = None
     attempts: int = 0
     extra: dict[str, Any] = {}

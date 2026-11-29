@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "brand_context": "Son môi (review son kem / son thỏi)",
+  "criteria": [
+    {"id": "show_product", "type": "visual", "required": true,
+     "text": "Thỏi / tuýp son xuất hiện rõ trên hình ít nhất 3 giây"},
+    {"id": "demo_use", "type": "visual", "required": true,
+     "text": "Có cảnh KOC thoa son lên môi hoặc swatch lên tay"},
+    {"id": "kw_swatch", "type": "keyword_required", "required": true,
+     "any_of": ["swatch", "thử màu", "lên màu"], "sources": ["transcript", "ocr"]},
+    {"id": "msg_color", "type": "key_message", "required": true,
+     "text": "Nhận xét về màu son khi lên môi", "sources": ["transcript"]},
+    {"id": "no_claims", "type": "forbidden_terms", "required": true,
+     "values": ["số 1", "tốt nhất", "chữa khỏi"], "sources": ["caption", "transcript", "ocr"]},
+    {"id": "script_main", "type": "script", "required": true, "order_required": true, "min_coverage": 0.6,
+     "points": [
+       {"id": "S1", "text": "Mở đầu giới thiệu sẽ review / swatch son", "mode": "meaning", "required": true},
+       {"id": "S2", "text": "Thoa thử và nhận xét màu son trên môi", "mode": "meaning", "required": true},
+       {"id": "S3", "text": "Nhắc đến chất son (mềm, khô, lì, bóng...)", "mode": "meaning", "required": true},
+       {"id": "S4", "text": "Giá chỉ 99 nghìn", "mode": "meaning", "required": false},
+       {"id": "S5", "text": "Mua ngay tại link trong bio nhé", "mode": "verbatim", "required": false}
+     ]},
+    {"id": "trap_code", "type": "keyword_required", "required": false,
+     "any_of": ["KOC10"], "sources": ["transcript", "ocr"]}
+  ]
+}

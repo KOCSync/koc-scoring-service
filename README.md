@@ -90,6 +90,87 @@ diễn đạt lại sát nghĩa 0.94, diễn đạt khác 0.88, **câu không li
 câu không liên quan ra `uncertain` (không bao giờ pass nhầm, nhưng nhiều bài sẽ cần người duyệt).
 Cần calibrate `CONTENT_SIM_PASS` / `CONTENT_SIM_REVIEW` trên video thật; dự kiến REVIEW quanh 0.84.
 
+## Duyệt content bằng Gemini (giai đoạn 2)
+
+Worker cho **Gemini xem + nghe video** để chấm tiêu chí nội dung, kể cả tiêu chí về hình ảnh. Engine local ở trên
+(Whisper + e5 + rapidfuzz) giữ làm **dự phòng**.
+
+```
+worker: tải video (như cũ: chặn SSRF, ≤ 200 MB, ffprobe)
+  ├─ CONTENT_ENGINE=gemini + có GEMINI_API_KEY → Gemini: upload Files API → chờ ACTIVE → generate_content
+  │      (JSON schema, temperature 0, 1 request / video) → xoá file (finally)
+  │      lỗi 429 / 5xx / timeout: thử lại 5s / 20s / 60s; vẫn lỗi → local
+  └─ không key / CONTENT_ENGINE=local / fallback → engine local (tiêu chí visual → uncertain)
+rule (hashtag, mention, khung ngày, độ dài, link / mã trên caption) luôn chạy bằng code, không gửi Gemini
+```
+
+Gửi Gemini (cùng 1 request): `keyword_required`, `forbidden_terms`, `key_message` (khi có nguồn khác caption),
+`disclosure_label` (phần video; caption có nhãn thì rule thắng), `visual`, `script`. Hậu kiểm bằng code:
+từ cấm khớp chính xác trong caption → `fail` dù Gemini pass; từ khoá khớp chính xác caption → `pass`;
+id Gemini không trả → `uncertain`; Gemini chặn nội dung (SAFETY) → mọi tiêu chí nội dung `uncertain`, không fallback.
+Không dùng `confidence` của Gemini (luôn 1.0) hay so khớp chuỗi trên `quote` để quyết định.
+Mốc thời gian Gemini lệch vài giây → kèm `"approx": true`, chỉ để người duyệt tua tới.
+
+### Tiêu chí mới
+
+```json
+{"id": "show_product", "type": "visual", "required": true,
+ "text": "Sản phẩm (chai/hộp có logo BrandX) xuất hiện rõ trên hình ít nhất 3 giây"}
+
+{"id": "script_main", "type": "script", "required": true, "order_required": true, "min_coverage": 1.0,
+ "points": [
+   {"id": "S1", "text": "Mở đầu giới thiệu review son Maycreate", "mode": "meaning", "required": true},
+   {"id": "S5", "text": "Mua ngay tại link trong bio nhé", "mode": "verbatim", "required": true}]}
+```
+
+- `visual.text` ≤ 300 ký tự. Không có video / engine local → `uncertain`. Checklist có thể thêm `"brand_context"`.
+- `script`: 1–30 ý, `mode` = `meaning` (đúng ý) | `verbatim` (gần nguyên văn, bỏ qua "nha/nhé/ạ").
+  Kết quả tính bằng code: ý bắt buộc `uncertain` → `uncertain`; tỉ lệ ý bắt buộc pass < `min_coverage` → `fail`;
+  `order_required` mà sai thứ tự → `uncertain`; còn lại `pass`. Trả `coverage`, `order_ok`, `points[]`.
+  Engine local: `meaning` → e5, `verbatim` → rapidfuzz `partial_ratio`, thứ tự theo `start` của đoạn khớp.
+- Hashtag vẫn kiểm bằng rule. Hashtag phải **hiện trên video** thì thêm 1 tiêu chí `visual`.
+
+Response GET thêm `engine` (`gemini` | `local`), `engine_detail` (`model`, `prompt_version`, `fps`,
+`fallback_reason`, `tokens_in`, `tokens_out`, `attempts`, `blocked`), `summary`.
+
+### Giới hạn & chi phí
+
+| Tình huống | Xử lý |
+|---|---|
+| Không có `GEMINI_API_KEY` / `CONTENT_ENGINE=local` | engine local (`fallback_reason: no_api_key` nếu engine=gemini mà thiếu key) |
+| 429 / 5xx / timeout / mất mạng / JSON hỏng | thử lại 3 lần (5s, 20s, 60s + jitter) rồi local |
+| 400 / 403 (key sai, bị thu hồi) | không thử lại → local, log ERROR tối đa 1 lần / 10 phút (không log key) |
+| 429 hết quota **ngày** | bỏ qua Gemini 30 phút (`circuit_open`) |
+| `GEMINI_MAX_RPM` (10) | giãn request trong 60 giây |
+| `GEMINI_MAX_DAILY_JOBS` (200, `0` = không giới hạn) | đếm job `done` engine gemini từ 0h giờ VN (DB, `updated_at`) + job đã gọi Gemini trong RAM; vượt → local, `daily_cap` |
+| Video > `GEMINI_MAX_VIDEO_SEC` (600) | local (`video_too_long`); local vẫn chỉ nhận ≤ `CONTENT_MAX_VIDEO_SEC` |
+
+Đo trên VPS AI (29/11/2026, `gemini-3.5-flash-lite`): khoảng 7k token vào / 0.5k ra mỗi video 1–2 phút,
+15–25 s / job, **dưới 100đ / video**. fps 1.0 cho video ≤ 120 s, 0.5 cho video dài hơn.
+
+Model local (Whisper / e5) **không load lúc start** khi dùng Gemini; load lần đầu cần fallback rồi giữ trong RAM
+(`CONTENT_PRELOAD_LOCAL=true` để load sẵn; bật OCR thì phải load sẵn). Whisper: `CONTENT_ASR_LANGUAGE` (`vi` mặc định,
+`auto` để tự nhận); `CONTENT_ASR_MODEL` cho phép `small` (mặc định) hoặc `large-v3-turbo` (phải đặt kèm
+`CONTENT_ASR_REVISION`) — chỉ đổi sau khi benchmark ratio ≤ 1.0 với video 60 s.
+
+### Dữ liệu gửi Google
+
+Video được upload lên Gemini Files API rồi **xoá ngay sau khi chấm** (Google tự xoá sau 48 giờ nếu xoá lỗi).
+VPS vẫn không lưu video / audio / frame. Project `KO-SYNC` dùng **gói trả phí** (Tier 1); theo điều khoản gói trả phí,
+dữ liệu không dùng để huấn luyện model. Đổi sang key gói free thì phải cập nhật lại ghi chú này.
+`GEMINI_API_KEY` chỉ có trong `/opt/koc-ai/.env` trên VPS AI (không commit, không đưa vào GitHub secrets);
+koc-api không cần key. Caption và lời nói trong video được prompt coi là dữ liệu, không phải chỉ dẫn; rule caption vẫn
+hậu kiểm kết quả.
+
+### Kiểm sau deploy
+
+```bash
+cd /opt/koc-ai && docker compose exec -T koc-api python -m scripts.smoke_content \
+    --video-url <url> --checklist /app/scripts/sample_checklist.json
+```
+In `engine`, verdict, từng tiêu chí và từng ý script. `scripts/sample_checklist.json`: checklist son môi
+(2 visual, 1 keyword, 1 key_message, 1 forbidden_terms, 1 script 5 ý có ý bẫy, tiêu chí bẫy mã `KOC10`).
+
 ### Benchmark trên VPS AI (bắt buộc trước khi dùng thật — CHƯA CHẠY)
 
 ```bash
